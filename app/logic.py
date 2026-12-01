@@ -135,16 +135,21 @@ def active_mapping_id(conn, paper_type):
 
 
 def replace_mapping(conn, paper_type, rows, filename):
-    """整表更换某卷型的对照表（须在写事务内调用）。返回新对照版本号。"""
-    conn.execute(
-        "UPDATE mapping_versions SET active = 0 WHERE paper_type = ?", (paper_type,)
-    )
+    """暂存某卷型的新对照表（须在写事务内调用）。返回新对照版本号。
+
+    新对照以 active=0 暂存：重算期间它既不会被报送校验使用，也不会进入汇总口径；
+    只有换表重算完成、并在发布事务内调用 activate_mapping 后才生效。
+    因此重算中途失败/进程被杀时，重启后仍沿用最后一次发布的对照。
+    """
     cur = conn.execute(
         "INSERT INTO mapping_versions (paper_type, uploaded_at, filename, active)"
-        " VALUES (?, ?, ?, 1)",
+        " VALUES (?, ?, ?, 0)",
         (paper_type, now_iso(), filename),
     )
     mvid = cur.lastrowid
+    conn.execute(
+        "INSERT INTO staged_mappings (mapping_version_id) VALUES (?)", (mvid,)
+    )
     conn.executemany(
         "INSERT INTO mapping_rows (mapping_version_id, paper_qno, paper_option,"
         " bank_qno, bank_option) VALUES (?, ?, ?, ?, ?)",
@@ -154,6 +159,35 @@ def replace_mapping(conn, paper_type, rows, filename):
         ],
     )
     return mvid
+
+
+def activate_mapping(conn, paper_type, mvid):
+    """发布事务内切换生效对照：旧对照置为非生效，新对照生效（须在写事务内调用）。"""
+    conn.execute(
+        "UPDATE mapping_versions SET active = 0 WHERE paper_type = ? AND id <> ?",
+        (paper_type, mvid),
+    )
+    conn.execute(
+        "UPDATE mapping_versions SET active = 1 WHERE id = ?", (mvid,)
+    )
+    conn.execute("DELETE FROM staged_mappings WHERE mapping_version_id = ?", (mvid,))
+
+
+def discard_staged_mapping(conn, mvid):
+    """换表失败时清理暂存对照（须在写事务内调用）。
+
+    仅当该对照尚未生效时才删除；若它已生效（例如发布事务实际已提交），
+    保留它，避免误删最后一次发布的对照。
+    """
+    row = conn.execute(
+        "SELECT active FROM mapping_versions WHERE id = ?", (mvid,)
+    ).fetchone()
+    if row is not None and row["active"] == 1:
+        conn.execute("DELETE FROM staged_mappings WHERE mapping_version_id = ?", (mvid,))
+        return
+    conn.execute("DELETE FROM staged_mappings WHERE mapping_version_id = ?", (mvid,))
+    conn.execute("DELETE FROM mapping_rows WHERE mapping_version_id = ?", (mvid,))
+    conn.execute("DELETE FROM mapping_versions WHERE id = ?", (mvid,))
 
 
 # ---------------------------------------------------------------- 考点报送
@@ -205,15 +239,17 @@ def submit_report(conn, site, paper_type, rows, filename):
 
 # ---------------------------------------------------------------- 重算与发布
 
-def compute_contribution(conn, paper_type, delay=0.0):
-    """用当前生效对照表 + 各考点最后生效报表，重算某卷型的题库维度贡献。
+def compute_contribution(conn, paper_type, delay=0.0, mvid=None):
+    """用指定对照表（默认当前生效对照）+ 各考点最后生效报表，重算某卷型的题库维度贡献。
 
     只读（外加人为延时），不持写锁；返回 (对照版本号, 贡献dict, 警告列表)。
+    换表时传入暂存的新对照版本号，重算期间它尚未生效、不对外可见。
     找不到对照的历史报送行会被剔除并记入警告。
     """
     if delay > 0:
         time.sleep(delay)  # 演示/测试用：模拟换表后的重算耗时
-    mvid = active_mapping_id(conn, paper_type)
+    if mvid is None:
+        mvid = active_mapping_id(conn, paper_type)
     mapping = {}
     if mvid is not None:
         for r in conn.execute(
@@ -254,12 +290,8 @@ def _sort_key(value):
     return (0, int(value)) if str(value).isdigit() else (1, str(value))
 
 
-def store_state_and_publish(conn, paper_type, mvid, contrib, warnings,
-                            trigger_type, trigger_detail):
-    """写入某卷型最新贡献，并以“各卷型当前状态”发布一个新版本快照。
-
-    须在写事务内调用（事务很短，全局串行）。返回新版本号。
-    """
+def _upsert_paper_state(conn, paper_type, mvid, contrib, warnings):
+    """写入/更新某卷型的最新贡献状态（须在写事务内调用）。"""
     contrib_list = [
         [bq, bo, c]
         for (bq, bo), c in sorted(
@@ -282,18 +314,47 @@ def store_state_and_publish(conn, paper_type, mvid, contrib, warnings,
             now_iso(),
         ),
     )
+
+
+def store_state_and_publish(conn, paper_type, mvid, contrib, warnings,
+                            trigger_type, trigger_detail):
+    """写入某卷型最新贡献，并以“各卷型当前状态”发布一个新版本快照。
+
+    须在写事务内调用（事务很短，全局串行）。返回新版本号。
+
+    为保证本版纳入其他卷型“已生效但尚未发布版本”的补报，发布事务内对其他
+    卷型按“其已发布（生效）对照 + 各考点最后生效报表”重新计算，而不是沿用
+    可能滞后的 paper_state 缓存。
+    """
+    _upsert_paper_state(conn, paper_type, mvid, contrib, warnings)
+    # 其他卷型：以已生效对照重算（暂存中、尚未发布的对照不参与）。
+    for s in conn.execute("SELECT paper_type FROM paper_state ORDER BY paper_type"):
+        pt = s["paper_type"]
+        if pt == paper_type:
+            continue
+        pt_mvid = active_mapping_id(conn, pt)
+        _pt_mvid, pt_contrib, pt_warnings = compute_contribution(
+            conn, pt, mvid=pt_mvid
+        )
+        _upsert_paper_state(conn, pt, pt_mvid, pt_contrib, pt_warnings)
+
     states = conn.execute(
         "SELECT * FROM paper_state ORDER BY paper_type"
     ).fetchall()
-    # 汇总口径：各卷型当前生效对照表覆盖到的全部题库题号/选项（无作答记 0），
-    # 并集上叠加各卷型贡献。
+    # 汇总口径：各卷型“已发布”对照表（即该卷型 paper_state 记录的对照版本，
+    # 换表发布事务内已与新对照一起切换）覆盖到的全部题库题号/选项（无作答记 0），
+    # 并集上叠加各卷型贡献。不用 active 标记：暂存中、尚未发布的新对照不进入汇总。
     universe = set()
-    for r in conn.execute(
-        "SELECT DISTINCT mr.bank_qno, mr.bank_option FROM mapping_rows mr"
-        " JOIN mapping_versions mv ON mv.id = mr.mapping_version_id"
-        " WHERE mv.active = 1"
-    ):
-        universe.add((r["bank_qno"], r["bank_option"]))
+    for s in states:
+        if s["mapping_version_id"] is None:
+            continue
+        for r in conn.execute(
+            "SELECT DISTINCT bank_qno, bank_option FROM mapping_rows"
+            " WHERE mapping_version_id = ?",
+            (s["mapping_version_id"],),
+        ):
+            universe.add((r["bank_qno"], r["bank_option"]))
+
     paper_types = [s["paper_type"] for s in states]
     per_pt, totals, meta, all_warnings = {}, {}, {}, []
     for s in states:

@@ -21,6 +21,19 @@ def _csv_rows(csv_text):
     return list(csv.reader(io.StringIO(csv_text)))
 
 
+def _discard_staged(conn, mvid):
+    """清理发布失败/中断的暂存对照（短写事务，失败不影响原生效对照）。"""
+    try:
+        if conn.in_transaction:
+            conn.rollback()
+        conn.execute("BEGIN IMMEDIATE")
+        logic.discard_staged_mapping(conn, mvid)
+        conn.commit()
+    except Exception:  # noqa: BLE001
+        conn.rollback()
+        current_app.logger.exception("清理暂存对照失败（不影响已生效对照）")
+
+
 # ------------------------------------------------------------------ 页面
 
 @bp.get("/")
@@ -136,6 +149,7 @@ def api_upload_mapping():
 
     with _paper_lock(paper_type):  # 只阻塞本卷型
         conn = get_db()
+        # 第 1 步：暂存新对照（active=0）。重算期间不生效、不进入汇总。
         conn.execute("BEGIN IMMEDIATE")
         try:
             mvid = logic.replace_mapping(conn, paper_type, rows, f.filename)
@@ -143,26 +157,38 @@ def api_upload_mapping():
         except Exception:
             conn.rollback()
             raise
-        # 重算在写事务之外进行：其他卷型的报送/发布不必等待。
-        delay = current_app.config["MAPPING_RECOMPUTE_DELAY_SECONDS"]
-        mvid2, contrib, warnings = logic.compute_contribution(
-            conn, paper_type, delay=delay
-        )
-        conn.execute("BEGIN IMMEDIATE")
         try:
-            vid = logic.store_state_and_publish(
-                conn, paper_type, mvid2, contrib, warnings,
-                "mapping",
-                {
-                    "paper_type": paper_type,
-                    "mapping_version_id": mvid,
-                    "filename": f.filename,
-                },
+            # 第 2 步：用暂存的新对照重算（写事务之外；其他卷型可继续发布）。
+            delay = current_app.config["MAPPING_RECOMPUTE_DELAY_SECONDS"]
+            _mvid2, contrib, warnings = logic.compute_contribution(
+                conn, paper_type, delay=delay, mvid=mvid
             )
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
+            # 第 3 步：同一写事务内切换生效对照 + 写入重算结果 + 发布快照。
+            # 生效对照、汇总中的对照版号、重算人数与剔除警告一起切换。
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                logic.activate_mapping(conn, paper_type, mvid)
+                vid = logic.store_state_and_publish(
+                    conn, paper_type, mvid, contrib, warnings,
+                    "mapping",
+                    {
+                        "paper_type": paper_type,
+                        "mapping_version_id": mvid,
+                        "filename": f.filename,
+                    },
+                )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+        except Exception as exc:  # noqa: BLE001
+            # 发布前失败：清理暂存对照，该卷型继续沿用最后一次发布的对照。
+            _discard_staged(conn, mvid)
+            current_app.logger.exception("更换对照表失败，已回滚到上一次发布的对照")
+            return jsonify(
+                ok=False,
+                errors=[f"更换对照表失败，仍沿用上一次发布的对照：{exc}"],
+            ), 500
     return jsonify(
         ok=True, mapping_version_id=mvid, version_id=vid, warnings=warnings
     )

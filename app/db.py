@@ -31,6 +31,11 @@ CREATE TABLE IF NOT EXISTS mapping_rows (
     bank_option        TEXT NOT NULL,
     UNIQUE (mapping_version_id, paper_qno, paper_option)
 );
+-- 换表流程中“已写入、尚未发布”的对照版本。发布事务成功后删除；
+-- 进程中断会在重启时按此表清理，确保重启后仍沿用最后一次发布的对照。
+CREATE TABLE IF NOT EXISTS staged_mappings (
+    mapping_version_id INTEGER PRIMARY KEY REFERENCES mapping_versions(id)
+);
 CREATE TABLE IF NOT EXISTS reports (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     site         TEXT NOT NULL,
@@ -113,6 +118,53 @@ def close_db(_exc=None):
 def init_schema():
     conn = get_db()
     conn.executescript(SCHEMA)
+    repair_mapping_state(conn)
+
+
+def repair_mapping_state(conn):
+    """启动时修复换表一致性，保证重启后处理“最后一次发布的对照”。
+
+    1) 清理上次运行中未完成发布即中断的换表（staged_mappings）。
+    2) 若生效对照与各卷型已发布状态（paper_state）不一致（旧版遗留的中断数据），
+       以 paper_state 记录的对照为准回退生效标记。
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        for (mvid,) in conn.execute(
+            "SELECT mapping_version_id FROM staged_mappings"
+        ).fetchall():
+            conn.execute(
+                "DELETE FROM staged_mappings WHERE mapping_version_id = ?", (mvid,)
+            )
+            conn.execute(
+                "DELETE FROM mapping_rows WHERE mapping_version_id = ?", (mvid,)
+            )
+            conn.execute(
+                "DELETE FROM mapping_versions WHERE id = ? AND active = 0", (mvid,)
+            )
+        conn.execute("DELETE FROM staged_mappings")
+        for state in conn.execute(
+            "SELECT paper_type, mapping_version_id FROM paper_state"
+            " WHERE mapping_version_id IS NOT NULL"
+        ).fetchall():
+            pt, published = state["paper_type"], state["mapping_version_id"]
+            active = conn.execute(
+                "SELECT id FROM mapping_versions WHERE paper_type = ? AND active = 1",
+                (pt,),
+            ).fetchone()
+            if active is not None and active["id"] == published:
+                continue
+            conn.execute(
+                "UPDATE mapping_versions SET active = 0 WHERE paper_type = ?", (pt,)
+            )
+            conn.execute(
+                "UPDATE mapping_versions SET active = 1 WHERE id = ? AND paper_type = ?",
+                (published, pt),
+            )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def init_app(app):

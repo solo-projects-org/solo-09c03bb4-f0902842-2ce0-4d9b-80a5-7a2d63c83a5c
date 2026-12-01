@@ -3,14 +3,17 @@
 
 场景1 基本流程：上传对照 -> 报送 -> 整表替换 -> 无对照退回 -> 按版号下载
 场景2 换表退回：更换对照（含剔除警告）-> 旧卷面报送被整笔退回 -> 新卷面报送成功
-场景3 交错补报：换表重算期间，其他卷型的补报先发布
+场景3 交错补报：换表重算期间，其他卷型的补报先发布（且快照仍用已发布的旧对照）
 场景4 页面冒烟：各 GET 页面状态码
+场景5 换表中断恢复：发布前失败/停机 -> 沿用最后一次发布的对照，重启后也一样
 """
 import csv
 import io
 import json
 import os
+import signal
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -83,6 +86,15 @@ def get_version(client, vid):
     r = client.get(f"/api/versions/{vid}")
     assert r.status_code == 200, f"version {vid} not found"
     return r.get_json()
+
+
+def active_mapping_id(dbpath, paper_type):
+    rows = query(
+        dbpath,
+        "SELECT id FROM mapping_versions WHERE paper_type = ? AND active = 1",
+        (paper_type,),
+    )
+    return rows[0][0] if rows else None
 
 
 def download(client, vid):
@@ -282,6 +294,7 @@ def test_interleaved_publish():
     upload_mapping(c, "B", "mapping_B.csv")
     upload_report(c, "site01", "A", "report_site01_A.csv")
     upload_report(c, "site01", "B", "report_site01_B.csv")  # v1..v4
+    published_a = active_mapping_id(db, "A")  # 换表发布前已生效的旧对照
 
     result = {}
 
@@ -315,6 +328,32 @@ def test_interleaved_publish():
     _, aggb = parse_agg(download(c, vb))
     check(f"v{vb}（先发布）：A 卷仍是旧对照数值", agg_matches(aggb, "A", expA_old))
     check(f"v{vb}（先发布）：B 卷已含 site02 补报", agg_matches(aggb, "B", expB_new))
+    # 未发布的新对照不得提前进入其他卷型的快照：
+    # 新对照（v2）增加而旧对照（v1）没有的题库选项不得提前出现在 v{vb} 的汇总行中；
+    # 且快照中 A 卷的对照版号必须是当时已发布的旧对照。
+    keys_old = set(expA_old)
+    mapA2 = load_mapping_csv("mapping_A_v2.csv")
+    keys_new_only = {
+        k for k in expected_contrib(mapA2, [load_report_csv("report_site01_A.csv")])
+        if k not in keys_old
+    }
+    agg_keys = set(aggb)
+    check(
+        f"v{vb}（先发布）：汇总不含新对照独有的题库选项",
+        not (keys_new_only & agg_keys),
+        f"泄漏={sorted(keys_new_only & agg_keys)}",
+    )
+    check(
+        f"v{vb}（先发布）：汇总行与旧对照覆盖口径一致",
+        agg_keys == keys_old,
+        f"多出={sorted(agg_keys - keys_old)} 缺少={sorted(keys_old - agg_keys)}",
+    )
+    meta_b = get_version(c, vb)["meta"]
+    check(
+        f"v{vb}（先发布）：汇总中 A 卷对照版号为已发布的旧对照",
+        meta_b["A"]["mapping_version_id"] == published_a,
+        f"{meta_b.get('A')} vs {published_a}",
+    )
 
     mapA2 = load_mapping_csv("mapping_A_v2.csv")
     expA_new = expected_contrib(mapA2, [load_report_csv("report_site01_A.csv")])
@@ -322,6 +361,44 @@ def test_interleaved_publish():
     check(f"v{va}（换表）：A 卷按新对照重算（用最后生效报表）", agg_matches(agga, "A", expA_new))
     check(f"v{va}（换表）：B 卷保留补报数值", agg_matches(agga, "B", expB_new))
     check(f"v{va} 含 4 条剔除警告", len(get_version(c, va)["warnings"]) == 4)
+
+
+def test_publish_includes_committed_unpublished_report():
+    """其他卷型的补报已提交生效、但其版本尚未发布时，本卷型发布的新版仍须纳入。"""
+    print("== 场景3b：新版纳入其他卷型已生效（尚未发布版本）的补报 ==")
+    app, c, db = make_client()
+    upload_mapping(c, "A", "mapping_A.csv")
+    upload_mapping(c, "B", "mapping_B.csv")
+    upload_report(c, "site01", "A", "report_site01_A.csv")
+    upload_report(c, "site01", "B", "report_site01_B.csv")
+
+    # 模拟 A 卷补报：effective_reports 已切换，但该请求尚未走到“发布版本”
+    with app.app_context():
+        from app import logic
+        from app.db import get_db
+        conn = get_db()
+        conn.execute("BEGIN IMMEDIATE")
+        with open(os.path.join(SAMPLES, "report_site01_A_resubmit.csv"), "rb") as f:
+            data = f.read()
+        logic.submit_report(
+            conn, "site01", "A", logic.parse_report_csv(io.BytesIO(data)),
+            "report_site01_A_resubmit.csv",
+        )
+        conn.commit()
+
+    # B 卷补报发布：其快照应纳入 A 卷这笔已生效的补报
+    j = upload_report(c, "site01", "B", "report_site01_B.csv").get_json()
+    check("B 卷报送发布新版本", j.get("ok") is True, str(j))
+    _, agg = parse_agg(download(c, j["version_id"]))
+    expA = expected_contrib(
+        load_mapping_csv("mapping_A.csv"),
+        [load_report_csv("report_site01_A_resubmit.csv")],
+    )
+    check("新版纳入 A 卷已生效但尚未发布版本的补报",
+          agg_matches(agg, "A", expA))
+    check("A 卷数值为重报值（未叠加旧报送）",
+          agg[("1", "A")]["A_count"] == expA[("1", "A")],
+          str(agg.get(("1", "A"))))
 
 
 # ---------------------------------------------------------------- 场景4
@@ -341,11 +418,127 @@ def test_pages():
           and r.mimetype == "text/csv", str(r.headers))
 
 
+# ---------------------------------------------------------------- 场景5
+
+CRASH_CHILD = r'''
+"""子进程：上传 A 卷新对照表后卡在“重算”中，由父进程强杀以模拟停机。"""
+import io, os, sys
+sys.path.insert(0, {root!r})
+from app import create_app
+app = create_app({{"DATABASE": os.environ["CRASH_DB"],
+                   "MAPPING_RECOMPUTE_DELAY_SECONDS": 30}})
+c = app.test_client()
+with open(os.path.join({root!r}, "samples", "mapping_A_v2.csv"), "rb") as f:
+    data = f.read()
+print("POSTING", flush=True)
+c.post("/api/mappings",
+       data={{"paper_type": "A", "file": (io.BytesIO(data), "mapping_A_v2.csv")}},
+       content_type="multipart/form-data")
+print("DONE", flush=True)
+'''
+
+
+def test_interrupted_mapping_change():
+    print("== 场景5：换表发布前中断，重启后沿用最后一次发布的对照 ==")
+    tmpdir = tempfile.mkdtemp(prefix="examdb_crash_")
+    dbpath = os.path.join(tmpdir, "test.db")
+    app = create_app({
+        "DATABASE": dbpath,
+        "MAPPING_RECOMPUTE_DELAY_SECONDS": 0.0,
+        "TESTING": True,
+    })
+    c = app.test_client()
+
+    upload_mapping(c, "A", "mapping_A.csv")          # v1, m1
+    j = upload_report(c, "site01", "A", "report_site01_A.csv")  # v2
+    check("准备：旧对照 + 旧卷面报送已发布", j.get_json().get("version_id") == 2)
+
+    script = os.path.join(tmpdir, "crash_child.py")
+    with open(script, "w", encoding="utf-8") as f:
+        f.write(CRASH_CHILD.format(root=ROOT))
+    child = subprocess.Popen(
+        [sys.executable, script],
+        env={**os.environ, "CRASH_DB": dbpath},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    first = child.stdout.readline()
+    check("子进程已写入暂存对照、进入重算", first.strip() == "POSTING", first)
+    time.sleep(0.8)
+    child.send_signal(signal.SIGKILL)   # 模拟重算期间停机
+    child.wait()
+    m1 = query(dbpath, "SELECT id FROM mapping_versions WHERE paper_type='A' AND active=1")
+    check("停机时生效对照仍是最后一次发布的 m1", m1 == [(1,)],
+          str(m1))
+    staged = query(dbpath, "SELECT COUNT(*) FROM mapping_versions WHERE paper_type='A' AND active=0")
+    check("停机时新对照以暂存形式存在（未生效）", staged[0][0] == 1, str(staged))
+
+    # 重启
+    app2 = create_app({
+        "DATABASE": dbpath,
+        "MAPPING_RECOMPUTE_DELAY_SECONDS": 0.0,
+        "TESTING": True,
+    })
+    c2 = app2.test_client()
+    m1 = query(dbpath, "SELECT id FROM mapping_versions WHERE paper_type='A' AND active=1")
+    check("重启后生效对照仍为 m1", m1 == [(1,)], str(m1))
+    staged = query(dbpath, "SELECT COUNT(*) FROM staged_mappings")
+    check("重启后清理了未发布的暂存对照", staged[0][0] == 0, str(staged))
+
+    # 重启后按旧卷面报送仍可用（沿用旧对照），按新卷面报送被拒
+    r = upload_report(c2, "site01", "A", "report_site01_A.csv")
+    check("重启后按旧卷面（含卷面第5题）报送成功（沿用最后发布的对照）",
+          r.status_code == 200, str(r.get_json()))
+    # 旧、新对照都没有的卷面题仍被整笔退回
+    r = upload_report(c2, "site01", "A", csv_text="paper_qno,paper_option,count\n99,A,9\n")
+    check("重启后无对照项报送仍被整笔退回(400)", r.status_code == 400, str(r.get_json()))
+    # 重启后汇总仍按旧对照统计
+    _, agg = parse_agg(download(c2, 3))
+    mapA = load_mapping_csv("mapping_A.csv")
+    expA = expected_contrib(mapA, [load_report_csv("report_site01_A.csv")])
+    check("重启后新版本汇总仍按旧对照", agg_matches(agg, "A", expA))
+    check("重启后汇总中 A 卷对照版号为 m1",
+          get_version(c2, 3)["meta"]["A"]["mapping_version_id"] == 1)
+
+    # 失败路径（发布步骤抛异常）：直接调用逻辑接口模拟“发布前失败”
+    conn = sqlite3.connect(dbpath, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    try:
+        with app2.app_context():
+            from app import logic
+            conn.execute("BEGIN IMMEDIATE")
+            mvid_bad = logic.replace_mapping(conn, "A", [], "broken.csv")
+            conn.commit()
+            conn.execute("BEGIN IMMEDIATE")
+            logic.activate_mapping(conn, "A", mvid_bad)
+            conn.rollback()  # 模拟发布事务失败回滚
+        check("发布事务回滚后生效对照仍为 m1",
+              query(dbpath, "SELECT id FROM mapping_versions WHERE paper_type='A' AND active=1") == [(1,)])
+        # 模拟调用方失败清理
+        with app2.app_context():
+            conn.execute("BEGIN IMMEDIATE")
+            logic.discard_staged_mapping(conn, mvid_bad)
+            conn.commit()
+        check("失败清理后暂存对照行已删除",
+              query(dbpath, "SELECT COUNT(*) FROM mapping_versions WHERE id=? AND active=0", (mvid_bad,))[0][0] == 0)
+        check("失败清理后暂存标记已删除",
+              query(dbpath, "SELECT COUNT(*) FROM staged_mappings WHERE mapping_version_id=?", (mvid_bad,))[0][0] == 0)
+    finally:
+        conn.close()
+
+    # 旧版按版号下载仍是当时的快照
+    old = download(c2, 2)
+    _, agg2 = parse_agg(old)
+    check("旧版 v2 的 CSV 仍可原样下载且为旧对照口径",
+          agg_matches(agg2, "A", expA))
+
+
 if __name__ == "__main__":
     test_basic_flow()
     test_mapping_change_and_rejection()
     test_interleaved_publish()
+    test_publish_includes_committed_unpublished_report()
     test_pages()
+    test_interrupted_mapping_change()
     print(f"\n通过 {len(PASS)} 项，失败 {len(FAIL)} 项")
     if FAIL:
         print("失败项：")
