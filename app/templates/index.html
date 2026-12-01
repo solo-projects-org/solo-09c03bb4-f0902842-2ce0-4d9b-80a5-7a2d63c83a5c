@@ -1,0 +1,77 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card">
+  <h2 style="margin-top:0">最新汇总{% if version %}（版本 v{{ version["id"] }}）{% endif %}</h2>
+  {% if version %}
+  <p class="muted">
+    发布时间 {{ version["created_at"] }} ｜ 触发：{{ "考点报送" if version["trigger_type"] == "submission" else "更换对照表" }}
+    ｜ <a href="/versions/{{ version['id'] }}">查看详情</a>
+    ｜ <a href="/versions/{{ version['id'] }}/download">下载本版汇总 CSV</a>
+  </p>
+  {% else %}
+  <p>还没有任何版本。请先<a href="/upload/mapping">上传对照表</a>，再由考点报送数据。</p>
+  {% endif %}
+</div>
+
+{% if warnings %}
+<div class="warn">
+  <strong>本版警告（{{ warnings|length }} 条）：</strong>以下历史报送行在当前对照表中找不到对应项，汇总时已剔除：
+  <ul>
+    {% for w in warnings %}
+    <li>卷型 {{ w.paper_type }} ｜ 考点 {{ w.site }} ｜ 卷面题号 {{ w.paper_qno }} 选项 {{ w.paper_option }}（{{ w.count }} 人）</li>
+    {% endfor %}
+  </ul>
+</div>
+{% endif %}
+
+{% if rows %}
+<div class="card">
+  <div class="row">
+    <label>按题库题号筛选：<input id="q" placeholder="如 3"></label>
+    <span class="muted">共 {{ rows|length - 1 }} 行（题库题号 × 选项）</span>
+  </div>
+  <table id="t">
+    <thead>
+      <tr>
+        {% for h in rows[0] %}
+        <th>{{ {"bank_qno": "题库题号", "bank_option": "题库选项", "total_count": "作答总人数"}.get(h, h.replace("_count", "") + " 人数") }}</th>
+        {% endfor %}
+      </tr>
+    </thead>
+    <tbody>
+      {% for r in rows[1:] %}
+      <tr data-bq="{{ r[0] }}">
+        {% for c in r %}<td>{{ c }}</td>{% endfor %}
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+<script>
+document.getElementById('q').addEventListener('input', function (e) {
+  const v = e.target.value.trim();
+  document.querySelectorAll('#t tbody tr').forEach(function (tr) {
+    tr.style.display = (!v || tr.dataset.bq === v) ? '' : 'none';
+  });
+});
+</script>
+{% endif %}
+
+{% if states %}
+<div class="card">
+  <h3 style="margin-top:0">各卷型当前状态</h3>
+  <table>
+    <thead><tr><th>卷型</th><th>生效对照版本</th><th>最近重算时间（UTC）</th></tr></thead>
+    <tbody>
+      {% for s in states %}
+      <tr>
+        <td>{{ s["paper_type"] }}</td>
+        <td>{{ s["mapping_version_id"] if s["mapping_version_id"] is not none else "—" }}</td>
+        <td>{{ s["computed_at"] or "—" }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+{% endblock %}

@@ -1,0 +1,15 @@
+services:
+  web:
+    build: .
+    ports:
+      - "5000:5000"
+    environment:
+      APP_DB: /data/app.db
+      # 演示“换表重算期间其他卷型补报可先发布”时，可放开下行人为拉长重算耗时：
+      # MAPPING_RECOMPUTE_DELAY_SECONDS: "2"
+    volumes:
+      - appdata:/data
+    restart: unless-stopped
+
+volumes:
+  appdata:

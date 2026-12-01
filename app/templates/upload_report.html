@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card">
+  <h2 style="margin-top:0">考点报送</h2>
+  <p class="muted">
+    同一考点同一卷型重复报送即<strong>整表替换</strong>。CSV 列：<code>paper_qno, paper_option, count</code>
+    （也接受中文表头：卷面题号, 卷面选项, 作答人数）。
+    任一卷面题在当前对照表中找不到对应项时，整笔退回，对照与统计均不改动；每次报送成功都会发布一个新版本。
+  </p>
+  <form id="f">
+    <div class="row">
+      <label>考点：<input name="site" required placeholder="如 site01"></label>
+      <label>卷型：<input name="paper_type" required placeholder="如 A"></label>
+      <input type="file" name="file" accept=".csv" required>
+      <button type="submit">报送并发布</button>
+    </div>
+  </form>
+  <div id="out" style="display:none"></div>
+</div>
+<script>
+document.getElementById('f').addEventListener('submit', async function (e) {
+  e.preventDefault();
+  const out = document.getElementById('out');
+  out.style.display = 'block';
+  out.className = '';
+  out.textContent = '提交中……';
+  try {
+    const r = await fetch('/api/reports', {method: 'POST', body: new FormData(e.target)});
+    const j = await r.json();
+    if (r.ok && j.ok) {
+      out.className = 'ok';
+      out.textContent = '成功：报送编号 r' + j.report_id + '，已发布汇总版本 v' + j.version_id;
+    } else {
+      out.className = 'err';
+      out.textContent = '已整笔退回，对照与统计均未改动：\n' + (j.errors || ['未知错误']).join('\n');
+    }
+  } catch (err) {
+    out.className = 'err';
+    out.textContent = '请求失败：' + err;
+  }
+});
+</script>
+{% endblock %}

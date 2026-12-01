@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card">
+  <h2 style="margin-top:0">版本列表</h2>
+  <p class="muted">每次报送成功或更换对照表都会发布一个新版本；下载直接取当时保存的快照，不重算。</p>
+  {% if versions %}
+  <table>
+    <thead>
+      <tr><th>版本</th><th>发布时间（UTC）</th><th>触发</th><th>详情</th><th>警告</th><th>操作</th></tr>
+    </thead>
+    <tbody>
+      {% for v in versions %}
+      <tr>
+        <td>v{{ v.id }}</td>
+        <td>{{ v.created_at }}</td>
+        <td>{{ "考点报送" if v.trigger_type == "submission" else "更换对照表" }}</td>
+        <td>
+          {% if v.trigger_type == "submission" %}
+            考点 {{ v.trigger_detail.site }} ｜ 卷型 {{ v.trigger_detail.paper_type }} ｜ 报送 r{{ v.trigger_detail.report_id }}
+          {% else %}
+            卷型 {{ v.trigger_detail.paper_type }} ｜ 对照版本 m{{ v.trigger_detail.mapping_version_id }}
+          {% endif %}
+        </td>
+        <td>{{ v.warnings|length if v.warnings else "" }}</td>
+        <td>
+          <a href="/versions/{{ v.id }}">查看</a> ｜
+          <a href="/versions/{{ v.id }}/download">下载 CSV</a>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p>暂无版本。</p>
+  {% endif %}
+</div>
+{% endblock %}

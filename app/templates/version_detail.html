@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card">
+  <h2 style="margin-top:0">版本 v{{ version["id"] }}</h2>
+  <p class="muted">
+    发布时间 {{ version["created_at"] }} ｜ 触发：{{ "考点报送" if version["trigger_type"] == "submission" else "更换对照表" }}
+    （{{ trigger }}）｜ <a href="/versions/{{ version['id'] }}/download">下载本版汇总 CSV</a>
+  </p>
+  <h3>汇总时各卷型状态</h3>
+  <table>
+    <thead><tr><th>卷型</th><th>对照版本</th><th>重算时间（UTC）</th></tr></thead>
+    <tbody>
+      {% for pt, m in meta.items() %}
+      <tr><td>{{ pt }}</td><td>{{ m.mapping_version_id if m.mapping_version_id is not none else "—" }}</td><td>{{ m.computed_at or "—" }}</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+{% if warnings %}
+<div class="warn">
+  <strong>本版警告（{{ warnings|length }} 条）：</strong>以下历史报送行在当前对照表中找不到对应项，汇总时已剔除：
+  <ul>
+    {% for w in warnings %}
+    <li>卷型 {{ w.paper_type }} ｜ 考点 {{ w.site }} ｜ 卷面题号 {{ w.paper_qno }} 选项 {{ w.paper_option }}（{{ w.count }} 人）</li>
+    {% endfor %}
+  </ul>
+</div>
+{% endif %}
+
+<div class="card">
+  <h3 style="margin-top:0">汇总明细（按题库题号）</h3>
+  <table>
+    <thead>
+      <tr>
+        {% for h in rows[0] %}
+        <th>{{ {"bank_qno": "题库题号", "bank_option": "题库选项", "total_count": "作答总人数"}.get(h, h.replace("_count", "") + " 人数") }}</th>
+        {% endfor %}
+      </tr>
+    </thead>
+    <tbody>
+      {% for r in rows[1:] %}
+      <tr>{% for c in r %}<td>{{ c }}</td>{% endfor %}</tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}

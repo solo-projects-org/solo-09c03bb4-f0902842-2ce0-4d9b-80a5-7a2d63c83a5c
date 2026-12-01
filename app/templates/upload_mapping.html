@@ -1,0 +1,44 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card">
+  <h2 style="margin-top:0">上传 / 更换对照表</h2>
+  <p class="muted">
+    按卷型整表替换对照关系。CSV 列：<code>paper_qno, paper_option, bank_qno, bank_option</code>
+    （也接受中文表头：卷面题号, 卷面选项, 题库题号, 题库选项）。
+    更换后系统会用各考点该卷型<strong>最后生效的报表</strong>重算并发布新版本；
+    重算期间其他卷型的报送不受影响、可先发布。
+  </p>
+  <form id="f">
+    <div class="row">
+      <label>卷型：<input name="paper_type" required placeholder="如 A"></label>
+      <input type="file" name="file" accept=".csv" required>
+      <button type="submit">上传并发布</button>
+    </div>
+  </form>
+  <div id="out" style="display:none"></div>
+</div>
+<script>
+document.getElementById('f').addEventListener('submit', async function (e) {
+  e.preventDefault();
+  const out = document.getElementById('out');
+  out.style.display = 'block';
+  out.className = '';
+  out.textContent = '提交中……';
+  try {
+    const r = await fetch('/api/mappings', {method: 'POST', body: new FormData(e.target)});
+    const j = await r.json();
+    if (r.ok && j.ok) {
+      out.className = 'ok';
+      out.textContent = '成功：对照版本 m' + j.mapping_version_id + '，已发布汇总版本 v' + j.version_id
+        + (j.warnings && j.warnings.length ? '\n警告 ' + j.warnings.length + ' 条（历史报送行在新对照中无对应项，已剔除）' : '');
+    } else {
+      out.className = 'err';
+      out.textContent = '已整笔退回，对照与统计均未改动：\n' + (j.errors || ['未知错误']).join('\n');
+    }
+  } catch (err) {
+    out.className = 'err';
+    out.textContent = '请求失败：' + err;
+  }
+});
+</script>
+{% endblock %}
